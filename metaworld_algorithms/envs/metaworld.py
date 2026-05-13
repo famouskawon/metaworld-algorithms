@@ -1,7 +1,7 @@
 # pyright: reportAttributeAccessIssue=false, reportIncompatibleMethodOverride=false, reportOptionalMemberAccess=false
 from dataclasses import dataclass
 from functools import cached_property
-from typing import override
+from typing import Literal, override
 
 import gymnasium as gym
 import numpy as np
@@ -19,6 +19,7 @@ class MetaworldConfig(EnvConfig):
     reward_normalization_method: str | None = None
     normalize_observations: bool = False
     env_name: str | None = None
+    vector_strategy: Literal["async", "sync"] = "async"
 
     @cached_property
     @override
@@ -101,8 +102,8 @@ class MetaworldConfig(EnvConfig):
     @override
     def evaluate(
         self, envs: GymVectorEnv, agent: Agent
-    ) -> tuple[float, float, dict[str, float]]:
-        return evaluation(agent, envs, num_episodes=self.evaluation_num_episodes)[:3]
+    ) -> tuple[float, float, dict[str, float], dict[str, list[float]]]:
+        return evaluation(agent, envs, num_episodes=self.evaluation_num_episodes)
 
     @override
     def spawn(self, seed: int = 1) -> GymVectorEnv:
@@ -112,7 +113,7 @@ class MetaworldConfig(EnvConfig):
             use_one_hot=self.use_one_hot,
             terminate_on_success=self.terminate_on_success,
             max_episode_steps=self.max_episode_steps,
-            vector_strategy="async",
+            vector_strategy=self.vector_strategy,
             reward_function_version=self.reward_func_version,
             num_goals=self.num_goals,
             reward_normalization_method=self.reward_normalization_method,
@@ -211,7 +212,7 @@ class MetaworldMetaLearningConfig(MetaworldConfig, MetaLearningEnvConfig):
         kwargs = dict(
             seed=seed,
             terminate_on_success=self.terminate_on_success,
-            vector_strategy="async",
+            vector_strategy=self.vector_strategy,
             max_episode_steps=self.max_episode_steps,
             meta_batch_size=self.meta_batch_size,
             total_tasks_per_cls=self.total_goals_per_task_train,
@@ -232,7 +233,7 @@ class MetaworldMetaLearningConfig(MetaworldConfig, MetaLearningEnvConfig):
         kwargs = dict(
             seed=seed,
             terminate_on_success=True,
-            vector_strategy="async",
+            vector_strategy=self.vector_strategy,
             max_episode_steps=self.max_episode_steps,
             meta_batch_size=self.meta_batch_size,
             total_tasks_per_cls=self.total_goals_per_task_test,

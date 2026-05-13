@@ -17,6 +17,7 @@ from metaworld_algorithms.checkpoint import (
     get_last_agent_checkpoint_save_args,
     get_metadata_only_restore_args,
     load_env_checkpoints,
+    to_json_serializable,
 )
 from metaworld_algorithms.config.envs import EnvConfig, MetaLearningEnvConfig
 from metaworld_algorithms.config.rl import (
@@ -32,6 +33,7 @@ from metaworld_algorithms.rl.algorithms import (
 from metaworld_algorithms.rl.algorithms.base import (
     MetaLearningAlgorithm,
     OnPolicyAlgorithm,
+    build_eval_metrics,
 )
 from metaworld_algorithms.types import CheckpointMetadata
 
@@ -190,19 +192,21 @@ class Run:
 
         # Cleanup
         if self.checkpoint:
+            evaluation_returns_per_task: dict[str, list[float]] | None = None
             if isinstance(
                 agent, (OnPolicyAlgorithm, OffPolicyAlgorithm)
             ) and not isinstance(self.env, MetaLearningEnvConfig):
-                mean_success_rate, mean_returns, mean_success_per_task = (
-                    self.env.evaluate(envs, agent)
-                )
-
-            envs.close()
-            del envs
-
-            if isinstance(agent, MetaLearningAlgorithm) and isinstance(
+                (
+                    mean_success_rate,
+                    mean_returns,
+                    mean_success_per_task,
+                    evaluation_returns_per_task,
+                ) = self.env.evaluate(envs, agent)
+            elif isinstance(agent, MetaLearningAlgorithm) and isinstance(
                 self.env, MetaLearningEnvConfig
             ):
+                envs.close()
+                del envs
                 gc.collect()
                 eval_envs = self.env.spawn_test(self.seed)
                 mean_success_rate, mean_returns, mean_success_per_task = (
@@ -212,13 +216,17 @@ class Run:
                 del eval_envs
             else:
                 raise ValueError("Invalid agent / env combination.")
-            final_metrics = {
-                "charts/mean_success_rate": float(mean_success_rate),
-                "charts/mean_evaluation_return": float(mean_returns),
-            } | {
-                f"charts/{task_name}_success_rate": float(success_rate)
-                for task_name, success_rate in mean_success_per_task.items()
-            }
+
+            if not isinstance(agent, MetaLearningAlgorithm):
+                envs.close()
+                del envs
+
+            final_metrics = build_eval_metrics(
+                mean_success_rate,
+                mean_returns,
+                mean_success_per_task,
+                evaluation_returns_per_task,
+            )
             assert checkpoint_manager is not None
             checkpoint_manager.wait_until_finished()
 
@@ -227,9 +235,12 @@ class Run:
             checkpoint_manager.save(
                 self.training_config.total_steps + 1,
                 args=get_last_agent_checkpoint_save_args(agent, final_metrics),
-                metrics={
-                    k.removeprefix("charts/"): v for k, v in final_metrics.items()
-                },
+                metrics=to_json_serializable(
+                    {
+                        k.removeprefix("charts/"): v
+                        for k, v in final_metrics.items()
+                    }
+                ),
             )
             checkpoint_manager.wait_until_finished()
 

@@ -1,0 +1,16 @@
+.git
+.venv
+__pycache__
+*.py[cod]
+.pytest_cache
+.ruff_cache
+.mypy_cache
+.DS_Store
+MUJOCO_LOG.TXT
+wandb
+run_results
+run_logs
+run_logs_*
+*.orbax-checkpoint-tmp-*
+checkpoints
+*.log

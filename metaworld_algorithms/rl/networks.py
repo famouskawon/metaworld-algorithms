@@ -65,6 +65,117 @@ class ContinuousActionPolicyTorso(nn.Module):
         return mean, std
 
 
+class TaskDropoutMLP(nn.Module):
+    """MLP with task-conditioned dropout on hidden activations."""
+
+    head_dim: int
+    config: ContinuousActionPolicyConfig | QValueFunctionConfig
+    head_kernel_init: jax.nn.initializers.Initializer | None = None
+    head_bias_init: jax.nn.initializers.Initializer | None = None
+
+    @nn.compact
+    def __call__(
+        self,
+        x: jax.Array,
+        task_dropout_rates: jax.Array | None = None,
+        num_tasks: int = 0,
+        train: bool = False,
+    ) -> jax.Array:
+        network_config = self.config.network_config
+        keep_prob = None
+        if train and task_dropout_rates is not None and num_tasks > 0:
+            task_ids = x[..., -num_tasks:]
+            sample_rate = task_ids @ task_dropout_rates.reshape(-1, 1)
+            keep_prob = 1.0 - jnp.clip(sample_rate, 0.0, 0.95)
+
+        for i in range(network_config.depth):
+            if network_config.use_layer_norm and i != 0:
+                x = nn.LayerNorm()(x)
+            dense_out = nn.Dense(
+                network_config.width,
+                name=f"layer_{i}",
+                kernel_init=network_config.kernel_init(),
+                bias_init=network_config.bias_init(),
+                use_bias=network_config.use_bias,
+            )(x)
+            dense_out = network_config.activation(dense_out)
+            if keep_prob is not None:
+                mask = jax.random.bernoulli(
+                    self.make_rng("dropout"),
+                    p=keep_prob,
+                    shape=dense_out.shape,
+                )
+                dense_out = dense_out * mask / jnp.maximum(keep_prob, 1e-6)
+            if network_config.use_skip_connections and x.shape[-1] == network_config.width:
+                x = x + dense_out
+            else:
+                x = dense_out
+
+        if network_config.use_layer_norm and network_config.depth != 0:
+            x = nn.LayerNorm()(x)
+        return nn.Dense(
+            self.head_dim,
+            name=f"layer_{network_config.depth}",
+            kernel_init=self.head_kernel_init or network_config.kernel_init(),
+            bias_init=self.head_bias_init or network_config.bias_init(),
+            use_bias=network_config.use_bias,
+        )(x)
+
+
+class TaskDropoutContinuousActionPolicy(nn.Module):
+    """Continuous policy with task-conditioned hidden dropout in the MLP trunk."""
+
+    action_dim: int
+    config: ContinuousActionPolicyConfig
+
+    @nn.compact
+    def __call__(
+        self,
+        x: jax.Array,
+        task_dropout_rates: jax.Array | None = None,
+        num_tasks: int = 0,
+        train: bool = False,
+    ) -> distrax.Distribution:
+        mlp_head_dim = self.action_dim
+        if self.config.std_type == StdType.MLP_HEAD:
+            mlp_head_dim *= 2
+
+        head_kernel_init = uniform(1e-3)
+        if self.config.head_kernel_init is not None:
+            head_kernel_init = self.config.head_kernel_init()
+
+        head_bias_init = uniform(1e-3)
+        if self.config.head_bias_init is not None:
+            head_bias_init = self.config.head_bias_init()
+
+        x = TaskDropoutMLP(
+            config=self.config,
+            head_dim=mlp_head_dim,
+            head_kernel_init=head_kernel_init,
+            head_bias_init=head_bias_init,
+        )(x, task_dropout_rates, num_tasks, train)
+
+        if self.config.std_type == StdType.MLP_HEAD:
+            mean, log_std = jnp.split(x, 2, axis=-1)
+        elif self.config.std_type == StdType.PARAM:
+            mean = x
+            log_std = self.param(
+                "log_std", nn.initializers.zeros_init(), (self.action_dim,)
+            )
+            log_std = jnp.broadcast_to(log_std, mean.shape)
+        else:
+            raise ValueError("Invalid std_type: %s" % self.config.std_type)
+
+        log_std = jnp.clip(
+            log_std, min=self.config.log_std_min, max=self.config.log_std_max
+        )
+        std = jnp.exp(log_std)
+
+        if self.config.squash_tanh:
+            return TanhMultivariateNormalDiag(loc=mean, scale_diag=std)
+        return distrax.MultivariateNormalDiag(loc=mean, scale_diag=std)
+
+
 class ContinuousActionPolicy(nn.Module):
     """A Flax module representing the policy network for continous action spaces."""
 
@@ -227,6 +338,35 @@ class QValueFunction(nn.Module):
                 head_kernel_init=uniform(3e-3),
                 head_bias_init=uniform(3e-3),
             )(x)
+        else:
+            raise NotImplementedError(
+                "Value prediction as classification is not supported yet."
+            )
+
+
+class TaskDropoutQValueFunction(nn.Module):
+    """Q-function with task-conditioned hidden dropout in the shared MLP trunk."""
+
+    config: QValueFunctionConfig
+
+    @nn.compact
+    def __call__(
+        self,
+        state: jax.Array,
+        action: jax.Array,
+        task_dropout_rates: jax.Array | None = None,
+        num_tasks: int = 0,
+        train: bool = False,
+    ) -> jax.Array:
+        x = jnp.concatenate((action, state), axis=-1)
+
+        if not self.config.use_classification:
+            return TaskDropoutMLP(
+                config=self.config,
+                head_dim=1,
+                head_kernel_init=uniform(3e-3),
+                head_bias_init=uniform(3e-3),
+            )(x, task_dropout_rates, num_tasks, train)
         else:
             raise NotImplementedError(
                 "Value prediction as classification is not supported yet."

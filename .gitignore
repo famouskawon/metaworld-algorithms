@@ -177,3 +177,9 @@ flake.nix
 flake.lock
 
 run_results/
+run_logs/
+run_logs_*/
+wandb/
+checkpoints/
+MUJOCO_LOG.TXT
+*.orbax-checkpoint-tmp-*

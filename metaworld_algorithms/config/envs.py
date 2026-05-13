@@ -29,7 +29,7 @@ class EnvConfig(abc.ABC):
     @abc.abstractmethod
     def evaluate(
         self, envs: GymVectorEnv, agent: Agent
-    ) -> tuple[float, float, dict[str, float]]: ...
+    ) -> tuple[float, float, dict[str, float], dict[str, list[float]]]: ...
 
 
 @dataclass(frozen=True)

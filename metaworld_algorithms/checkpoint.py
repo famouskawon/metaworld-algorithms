@@ -26,6 +26,25 @@ class Checkpoint(TypedDict):
     metadata: CheckpointMetadata
 
 
+def to_json_serializable(value):
+    if isinstance(value, dict):
+        return {key: to_json_serializable(val) for key, val in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [to_json_serializable(val) for val in value]
+    if isinstance(value, np.generic):
+        return value.item()
+    if isinstance(value, np.ndarray):
+        if value.ndim == 0:
+            return value.item()
+        return value.tolist()
+    if hasattr(value, "shape") and hasattr(value, "dtype"):
+        array_value = np.asarray(value)
+        if array_value.ndim == 0:
+            return array_value.item()
+        return array_value.tolist()
+    return value
+
+
 def checkpoint_envs(envs: GymVectorEnv) -> list[tuple[str, dict]]:
     return envs.call("get_checkpoint")  # pyright: ignore [reportReturnType]
 
@@ -38,7 +57,8 @@ def get_last_agent_checkpoint_save_args(
     agent: "Algorithm", metrics: dict[str, float]
 ) -> ocp.args.CheckpointArgs:
     return ocp.args.Composite(
-        agent=ocp.args.StandardSave(agent), metadata=ocp.args.JsonSave(metrics)
+        agent=ocp.args.StandardSave(agent),
+        metadata=ocp.args.JsonSave(to_json_serializable(metrics)),
     )
 
 
@@ -70,17 +90,19 @@ def get_checkpoint_save_args(
 
     args = {
         "agent": ocp.args.StandardSave(agent),
-        "env_states": ocp.args.JsonSave(env_checkpoints),
+        "env_states": ocp.args.JsonSave(to_json_serializable(env_checkpoints)),
         "rngs": ocp.args.Composite(
             python_rng_state=ocp.args.StandardSave(random.getstate()),
             global_numpy_rng_state=ocp.args.NumpyRandomKeySave(np.random.get_state()),
         ),
         "metadata": ocp.args.JsonSave(
-            {
+            to_json_serializable(
+                {
                 "step": total_steps,
                 "episodes_ended": episodes_ended,
                 "timestamp": run_timestamp,
-            }
+                }
+            )
         ),
     }
     if buffer_args is not None:

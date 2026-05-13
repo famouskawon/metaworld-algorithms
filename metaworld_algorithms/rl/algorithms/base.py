@@ -9,7 +9,10 @@ import orbax.checkpoint as ocp
 from flax import struct
 from jaxtyping import Float
 
-from metaworld_algorithms.checkpoint import get_checkpoint_save_args
+from metaworld_algorithms.checkpoint import (
+    get_checkpoint_save_args,
+    to_json_serializable,
+)
 from metaworld_algorithms.config.envs import EnvConfig, MetaLearningEnvConfig
 from metaworld_algorithms.config.rl import (
     AlgorithmConfig,
@@ -23,7 +26,9 @@ from metaworld_algorithms.config.rl import (
 from metaworld_algorithms.monitoring.utils import log
 from metaworld_algorithms.rl.buffers import (
     AbstractReplayBuffer,
+    MultiTaskReplayBuffer,
     MultiTaskRolloutBuffer,
+    ReplayBuffer,
 )
 from metaworld_algorithms.types import (
     Action,
@@ -46,6 +51,42 @@ MetaLearningTrainingConfigType = TypeVar(
     "MetaLearningTrainingConfigType", bound=MetaLearningTrainingConfig
 )
 DataType = TypeVar("DataType", ReplayBufferSamples, Rollout, list[Rollout])
+
+
+def build_eval_metrics(
+    mean_success_rate: float,
+    mean_returns: float,
+    mean_success_per_task: dict[str, float],
+    evaluation_returns_per_task: dict[str, list[float]] | None = None,
+) -> dict[str, float]:
+    worst_success = (
+        min(mean_success_per_task.values()) if mean_success_per_task else 0.0
+    )
+    metrics = {
+        "charts/mean_success_rate": float(mean_success_rate),
+        "charts/mean_evaluation_return": float(mean_returns),
+        "eval/mean_success": float(mean_success_rate),
+        "eval/worst_success": float(worst_success),
+        "eval/mean_return": float(mean_returns),
+    } | {
+        f"charts/{task_name}_success_rate": float(success_rate)
+        for task_name, success_rate in mean_success_per_task.items()
+    } | {
+        f"eval/task_success/{task_name}": float(success_rate)
+        for task_name, success_rate in mean_success_per_task.items()
+    }
+    if evaluation_returns_per_task is not None:
+        metrics |= {
+            f"charts/{task_name}_evaluation_return": float(np.mean(task_returns))
+            for task_name, task_returns in evaluation_returns_per_task.items()
+            if task_returns
+        }
+        metrics |= {
+            f"eval/return/{task_name}": float(np.mean(task_returns))
+            for task_name, task_returns in evaluation_returns_per_task.items()
+            if task_returns
+        }
+    return metrics
 
 
 class Algorithm(
@@ -304,10 +345,12 @@ class GradientBasedMetaLearningAlgorithm(
                             episodes_ended,
                             run_timestamp,
                         ),
-                        metrics={
-                            k.removeprefix("charts/"): v
-                            for k, v in eval_metrics.items()
-                        },
+                        metrics=to_json_serializable(
+                            {
+                                k.removeprefix("charts/"): v
+                                for k, v in eval_metrics.items()
+                            }
+                        ),
                     )
                     print("- Saved Model")
 
@@ -543,7 +586,9 @@ class OffPolicyAlgorithm(
     ) -> AbstractReplayBuffer: ...
 
     @abc.abstractmethod
-    def update(self, data: ReplayBufferSamples) -> tuple[Self, LogDict]: ...
+    def update(
+        self, data: ReplayBufferSamples, log_task_metrics: bool = False
+    ) -> tuple[Self, LogDict]: ...
 
     @abc.abstractmethod
     def sample_action(self, observation: Observation) -> tuple[Self, Action]: ...
@@ -554,6 +599,90 @@ class OffPolicyAlgorithm(
     def reset(self, env_mask: npt.NDArray[np.bool_]) -> None:
         del env_mask
         pass  # For evaluation interface compatibility
+
+    def maybe_parameter_reset(self, total_steps: int) -> tuple[Self, LogDict]:
+        del total_steps
+        return self, {}
+
+    def maybe_single_task_focus_switch(
+        self, total_steps: int
+    ) -> tuple[Self, LogDict, bool]:
+        del total_steps
+        return self, {}, False
+
+    def spawn_success_buffer(
+        self, env_config: EnvConfig, config: OffPolicyTrainingConfig, seed: int = 1
+    ) -> ReplayBuffer | None:
+        del env_config, config, seed
+        return None
+
+    def update_with_success_buffer(
+        self,
+        data: ReplayBufferSamples,
+        success_buffer: ReplayBuffer | None,
+        replay_buffer: AbstractReplayBuffer | None = None,
+        log_task_metrics: bool = False,
+    ) -> tuple[Self, LogDict]:
+        del success_buffer, replay_buffer
+        return self.update(data, log_task_metrics)
+
+    def update_task_solved_status(
+        self,
+        mean_success_per_task: dict[str, float],
+        task_names: list[str],
+        total_steps: int,
+    ) -> tuple[Self, LogDict]:
+        del mean_success_per_task, task_names, total_steps
+        return self, {}
+
+    def get_task_solved_mask(self) -> npt.NDArray[np.bool_] | None:
+        return None
+
+    def get_replay_sampling_task_mask(self) -> npt.NDArray[np.bool_] | None:
+        return None
+
+    def get_online_replay_task_mask(self) -> npt.NDArray[np.bool_] | None:
+        return None
+
+    def register_successful_tasks(
+        self, task_indices: npt.NDArray[np.int_]
+    ) -> tuple[Self, LogDict]:
+        del task_indices
+        return self, {}
+
+    def update_train_task_metrics(
+        self,
+        mean_train_return_per_task: dict[str, float],
+        task_names: list[str],
+        total_steps: int,
+    ) -> tuple[Self, LogDict]:
+        del mean_train_return_per_task, task_names, total_steps
+        return self, {}
+
+    def get_replay_sampling_task_distribution(
+        self, task_indices: npt.NDArray[np.int_]
+    ) -> tuple[npt.NDArray[np.float32] | None, LogDict]:
+        del task_indices
+        return None, {}
+
+    def uses_trajectory_return_weighted_sampling(self) -> bool:
+        return False
+
+    def get_transition_sampling_options(
+        self,
+        total_steps: int,
+        replay_buffer: AbstractReplayBuffer | None = None,
+    ) -> tuple[dict[str, object], LogDict]:
+        del total_steps, replay_buffer
+        return {}, {}
+
+    def get_diagnostic_metrics(
+        self,
+        replay_buffer: AbstractReplayBuffer | None,
+        task_names: list[str],
+    ) -> dict[str, float]:
+        del replay_buffer, task_names
+        return {}
 
     @override
     def train(
@@ -570,6 +699,13 @@ class OffPolicyAlgorithm(
     ) -> Self:
         global_episodic_return: Deque[float] = deque([], maxlen=20 * self.num_tasks)
         global_episodic_length: Deque[int] = deque([], maxlen=20 * self.num_tasks)
+        try:
+            task_names = list(envs.get_attr("task_name"))
+        except (AttributeError, KeyError):
+            task_names = [f"task_{task_idx}" for task_idx in range(self.num_tasks)]
+        task_episodic_return = {
+            task_name: deque([], maxlen=20) for task_name in task_names
+        }
 
         obs, _ = envs.reset()
 
@@ -583,11 +719,48 @@ class OffPolicyAlgorithm(
         replay_buffer = self.spawn_replay_buffer(env_config, config, seed)
         if buffer_checkpoint is not None:
             replay_buffer.load_checkpoint(buffer_checkpoint)
+        success_buffer = self.spawn_success_buffer(env_config, config, seed)
+        episode_trajectories = [
+            {
+                "obs": [],
+                "next_obs": [],
+                "actions": [],
+                "rewards": [],
+                "dones": [],
+                "buffer_rows": [],
+                "task_ids": [],
+            }
+            for _ in range(envs.num_envs)
+        ]
+        episode_success = np.zeros((envs.num_envs,), dtype=bool)
+        track_replay_trajectory_returns = isinstance(
+            replay_buffer, MultiTaskReplayBuffer
+        ) and self.uses_trajectory_return_weighted_sampling()
 
         start_time = time.time()
 
         for global_step in range(start_step, config.total_steps // envs.num_envs):
             total_steps = global_step * envs.num_envs
+
+            self, reset_logs = self.maybe_parameter_reset(total_steps)
+            if reset_logs:
+                print(f"total_steps={total_steps}, parameter reset triggered")
+                if track:
+                    log(reset_logs, step=total_steps)
+
+            self, focus_logs, clear_replay_buffers = self.maybe_single_task_focus_switch(
+                total_steps
+            )
+            if clear_replay_buffers:
+                replay_buffer.reset()
+                if success_buffer is not None:
+                    success_buffer.reset()
+                for trajectory in episode_trajectories:
+                    for key in trajectory:
+                        trajectory[key].clear()
+                episode_success.fill(False)
+            if focus_logs and track:
+                log(focus_logs, step=total_steps)
 
             if global_step < config.warmstart_steps:
                 actions = envs.action_space.sample()
@@ -602,41 +775,269 @@ class OffPolicyAlgorithm(
                 buffer_obs = np.where(
                     done[:, None], np.stack(infos["final_obs"]), next_obs
                 )
-            replay_buffer.add(obs, buffer_obs, actions, rewards, done)
+            task_ids = None
+            if success_buffer is not None or track_replay_trajectory_returns:
+                task_ids = np.argmax(obs[:, -self.num_tasks :], axis=1)
+            replay_add_task_mask = None
+            if isinstance(replay_buffer, MultiTaskReplayBuffer):
+                replay_add_task_mask = self.get_online_replay_task_mask()
+                replay_row_idx = replay_buffer.pos
+            else:
+                replay_row_idx = None
+
+            if (
+                replay_add_task_mask is not None
+                and isinstance(replay_buffer, MultiTaskReplayBuffer)
+            ):
+                replay_buffer.add_with_task_mask(
+                    obs,
+                    buffer_obs,
+                    actions,
+                    rewards,
+                    done,
+                    replay_add_task_mask,
+                )
+            else:
+                replay_buffer.add(obs, buffer_obs, actions, rewards, done)
+
+            if success_buffer is not None or track_replay_trajectory_returns:
+                success = np.asarray(
+                    infos.get("success", np.zeros((envs.num_envs,), dtype=np.float32))
+                )
+                success_mask = success > 0.5
+                successful_task_indices: list[int] = []
+
+                for env_idx in range(envs.num_envs):
+                    trajectory = episode_trajectories[env_idx]
+                    trajectory["obs"].append(obs[env_idx].copy())
+                    trajectory["next_obs"].append(buffer_obs[env_idx].copy())
+                    trajectory["actions"].append(actions[env_idx].copy())
+                    trajectory["rewards"].append(np.array(rewards[env_idx], copy=True))
+                    trajectory["dones"].append(np.array(done[env_idx], copy=True))
+                    if replay_row_idx is not None:
+                        trajectory["buffer_rows"].append(int(replay_row_idx))
+                    if task_ids is not None:
+                        trajectory["task_ids"].append(int(task_ids[env_idx]))
+                    episode_success[env_idx] = (
+                        episode_success[env_idx] or success_mask[env_idx]
+                    )
+
+                    if done[env_idx]:
+                        episode_return = infos["final_info"]["episode"]["r"][env_idx]
+                        trajectory_task_idx = (
+                            trajectory["task_ids"][-1]
+                            if trajectory["task_ids"]
+                            else int(env_idx)
+                        )
+                        if (
+                            track_replay_trajectory_returns
+                            and isinstance(replay_buffer, MultiTaskReplayBuffer)
+                        ):
+                            replay_buffer.annotate_task_trajectory(
+                                trajectory_task_idx,
+                                trajectory["buffer_rows"],
+                                float(episode_return),
+                            )
+                        if success_buffer is not None and episode_success[env_idx]:
+                            success_buffer.add(
+                                np.asarray(trajectory["obs"], dtype=np.float32),
+                                np.asarray(trajectory["next_obs"], dtype=np.float32),
+                                np.asarray(trajectory["actions"], dtype=np.float32),
+                                np.asarray(trajectory["rewards"], dtype=np.float32),
+                                np.asarray(trajectory["dones"], dtype=np.float32),
+                            )
+                            successful_task_indices.append(int(task_ids[env_idx]))
+
+                        for key in trajectory:
+                            trajectory[key].clear()
+                        episode_success[env_idx] = False
+
+                if successful_task_indices:
+                    self, success_logs = self.register_successful_tasks(
+                        np.asarray(successful_task_indices, dtype=np.int32)
+                    )
+                    if track and success_logs:
+                        log(success_logs, step=total_steps)
 
             obs = next_obs
 
             for i, env_ended in enumerate(done):
                 if env_ended:
-                    global_episodic_return.append(
-                        infos["final_info"]["episode"]["r"][i]
-                    )
+                    episode_return = infos["final_info"]["episode"]["r"][i]
+                    global_episodic_return.append(episode_return)
                     global_episodic_length.append(
                         infos["final_info"]["episode"]["l"][i]
                     )
+                    task_episodic_return[task_names[i]].append(episode_return)
                     episodes_ended += 1
 
             if global_step % 500 == 0 and global_episodic_return:
+                mean_train_return_per_task = {
+                    task_name: float(np.mean(list(task_returns)))
+                    for task_name, task_returns in task_episodic_return.items()
+                    if task_returns
+                }
+                self, train_task_logs = self.update_train_task_metrics(
+                    mean_train_return_per_task,
+                    task_names,
+                    total_steps,
+                )
                 print(
                     f"global_step={total_steps}, mean_episodic_return={np.mean(list(global_episodic_return))}"
                 )
                 if track:
-                    log(
-                        {
-                            "charts/mean_episodic_return": np.mean(
-                                list(global_episodic_return)
-                            ),
-                            "charts/mean_episodic_length": np.mean(
-                                list(global_episodic_length)
-                            ),
-                        },
-                        step=total_steps,
-                    )
+                    train_metrics = {
+                        "charts/mean_episodic_return": np.mean(
+                            list(global_episodic_return)
+                        ),
+                        "charts/mean_episodic_length": np.mean(
+                            list(global_episodic_length)
+                        ),
+                    } | {
+                        f"charts/{task_name}_train_return": float(
+                            np.mean(list(task_returns))
+                        )
+                        for task_name, task_returns in task_episodic_return.items()
+                        if task_returns
+                    }
+                    train_metrics |= train_task_logs
+                    log(train_metrics, step=total_steps)
 
             if global_step > config.warmstart_steps:
                 # Update the agent with data
-                data = replay_buffer.sample(config.batch_size)
-                self, logs = self.update(data)
+                active_rl_task_count = None
+                replay_sampling_logs: LogDict = {}
+                transition_sampling_options, transition_sampling_logs = (
+                    self.get_transition_sampling_options(total_steps, replay_buffer)
+                )
+                sampled_task_indices_for_log: npt.NDArray[np.int_] | None = None
+                sampling_probs_for_log: npt.NDArray[np.float32] | None = None
+                if isinstance(replay_buffer, MultiTaskReplayBuffer):
+                    replay_sampling_task_mask = self.get_replay_sampling_task_mask()
+                    if replay_sampling_task_mask is not None:
+                        active_rl_task_indices = np.flatnonzero(replay_sampling_task_mask)
+                        active_rl_task_count = int(active_rl_task_indices.size)
+                        if active_rl_task_indices.size == 0:
+                            if global_step % 100 == 0 and track:
+                                log(
+                                    {
+                                        "scheduler/num_active_rl_tasks_current": 0.0,
+                                        "scheduler/no_active_rl_tasks": 1.0,
+                                    },
+                                    step=total_steps,
+                                )
+                            continue
+                        sampling_probs, replay_sampling_logs = (
+                            self.get_replay_sampling_task_distribution(
+                                active_rl_task_indices.astype(np.int64)
+                            )
+                        )
+                        if sampling_probs is not None:
+                            sampled_task_indices_for_log = active_rl_task_indices.astype(
+                                np.int64
+                            )
+                            sampling_probs_for_log = np.asarray(
+                                sampling_probs, dtype=np.float32
+                            )
+                            data = replay_buffer.sample_from_tasks_with_probs(
+                                active_rl_task_indices.tolist(),
+                                sampling_probs,
+                                config.batch_size,
+                                **transition_sampling_options,
+                            )
+                        else:
+                            sampled_task_indices_for_log = active_rl_task_indices.astype(
+                                np.int64
+                            )
+                            sampling_probs_for_log = np.full(
+                                active_rl_task_indices.size,
+                                1.0 / max(active_rl_task_indices.size, 1),
+                                dtype=np.float32,
+                            )
+                            data = replay_buffer.sample_from_tasks(
+                                active_rl_task_indices.tolist(),
+                                config.batch_size,
+                                **transition_sampling_options,
+                            )
+                    else:
+                        all_task_indices = np.arange(self.num_tasks, dtype=np.int64)
+                        sampling_probs, replay_sampling_logs = (
+                            self.get_replay_sampling_task_distribution(
+                                all_task_indices
+                            )
+                        )
+                        if sampling_probs is not None:
+                            sampled_task_indices_for_log = all_task_indices
+                            sampling_probs_for_log = np.asarray(
+                                sampling_probs, dtype=np.float32
+                            )
+                            data = replay_buffer.sample_from_tasks_with_probs(
+                                all_task_indices.tolist(),
+                                sampling_probs,
+                                config.batch_size,
+                                **transition_sampling_options,
+                            )
+                        else:
+                            sampled_task_indices_for_log = all_task_indices
+                            sampling_probs_for_log = np.full(
+                                all_task_indices.size,
+                                1.0 / max(all_task_indices.size, 1),
+                                dtype=np.float32,
+                            )
+                            data = replay_buffer.sample_from_tasks(
+                                all_task_indices.tolist(),
+                                config.batch_size,
+                                **transition_sampling_options,
+                            )
+                else:
+                    data = replay_buffer.sample(config.batch_size)
+
+                self, logs = self.update_with_success_buffer(
+                    data,
+                    success_buffer,
+                    replay_buffer,
+                    log_task_metrics=(global_step % 100 == 0),
+                )
+                if active_rl_task_count is not None:
+                    logs["scheduler/num_active_rl_tasks_current"] = float(
+                        active_rl_task_count
+                    )
+                if replay_add_task_mask is not None:
+                    logs["scheduler/num_online_rl_tasks_current"] = float(
+                        np.asarray(replay_add_task_mask, dtype=np.float32).sum()
+                    )
+                logs |= replay_sampling_logs
+                logs |= transition_sampling_logs
+                if (
+                    sampled_task_indices_for_log is not None
+                    and sampling_probs_for_log is not None
+                ):
+                    for task_idx, prob in zip(
+                        sampled_task_indices_for_log, sampling_probs_for_log
+                    ):
+                        if int(task_idx) < len(task_names):
+                            logs[
+                                f"train/task_sampling_prob/{task_names[int(task_idx)]}"
+                            ] = float(prob)
+                task_named_prefixes = {
+                    "xtd/positive_ratio_task_": "xtd/positive_ratio/",
+                    "xtd/dispersion_task_": "xtd/dispersion/",
+                    "xtd/peak_revisit_task_": "xtd/peak_revisit/",
+                    "xtd/activity_score_task_": "xtd/activity_score/",
+                    "xtd/dead_score_task_": "xtd/dead_score/",
+                    "quadrant/id_task_": "quadrant/id/",
+                    "quadrant/performance_score_task_": "quadrant/performance_score/",
+                    "quadrant/signal_score_task_": "quadrant/signal_score/",
+                    "loss/recover_actor_task_": "loss/recover_actor/",
+                    "recover/lambda_task_": "recover/lambda/",
+                    "recover/kl_to_old_policy_task_": "recover/kl_to_old_policy/",
+                    "recover/action_shift_task_": "recover/action_shift/",
+                }
+                for prefix, named_prefix in task_named_prefixes.items():
+                    for task_idx, task_name in enumerate(task_names):
+                        key = f"{prefix}{task_idx}"
+                        if key in logs:
+                            logs[f"{named_prefix}{task_name}"] = logs[key]
 
                 # Logging
                 if global_step % 100 == 0:
@@ -654,16 +1055,28 @@ class OffPolicyAlgorithm(
                     and done.any()
                     and global_step > 0
                 ):
-                    mean_success_rate, mean_returns, mean_success_per_task = (
-                        env_config.evaluate(envs, self)
+                    (
+                        mean_success_rate,
+                        mean_returns,
+                        mean_success_per_task,
+                        evaluation_returns_per_task,
+                    ) = env_config.evaluate(envs, self)
+                    eval_metrics = build_eval_metrics(
+                        mean_success_rate,
+                        mean_returns,
+                        mean_success_per_task,
+                        evaluation_returns_per_task,
                     )
-                    eval_metrics = {
-                        "charts/mean_success_rate": float(mean_success_rate),
-                        "charts/mean_evaluation_return": float(mean_returns),
-                    } | {
-                        f"charts/{task_name}_success_rate": float(success_rate)
-                        for task_name, success_rate in mean_success_per_task.items()
-                    }
+                    self, solved_logs = self.update_task_solved_status(
+                        mean_success_per_task,
+                        task_names,
+                        total_steps,
+                    )
+                    eval_metrics |= solved_logs
+                    eval_metrics |= self.get_diagnostic_metrics(
+                        replay_buffer,
+                        task_names,
+                    )
                     print(
                         f"total_steps={total_steps}, mean evaluation success rate: {mean_success_rate:.4f}"
                         + f" return: {mean_returns:.4f}"
@@ -689,14 +1102,21 @@ class OffPolicyAlgorithm(
                                 run_timestamp,
                                 buffer=replay_buffer,
                             ),
-                            metrics={
-                                k.removeprefix("charts/"): v
-                                for k, v in eval_metrics.items()
-                            },
+                            metrics=to_json_serializable(
+                                {
+                                    k.removeprefix("charts/"): v
+                                    for k, v in eval_metrics.items()
+                                }
+                            ),
                         )
 
                     # Reset envs again to exit eval mode
                     obs, _ = envs.reset()
+                    if success_buffer is not None:
+                        for trajectory in episode_trajectories:
+                            for key in trajectory:
+                                trajectory[key].clear()
+                        episode_success.fill(False)
 
         return self
 
@@ -848,16 +1268,18 @@ class OnPolicyAlgorithm(
                     and episode_started.any()
                     and global_step > 0
                 ):
-                    mean_success_rate, mean_returns, mean_success_per_task = (
-                        env_config.evaluate(envs, self)
+                    (
+                        mean_success_rate,
+                        mean_returns,
+                        mean_success_per_task,
+                        evaluation_returns_per_task,
+                    ) = env_config.evaluate(envs, self)
+                    eval_metrics = build_eval_metrics(
+                        mean_success_rate,
+                        mean_returns,
+                        mean_success_per_task,
+                        evaluation_returns_per_task,
                     )
-                    eval_metrics = {
-                        "charts/mean_success_rate": float(mean_success_rate),
-                        "charts/mean_evaluation_return": float(mean_returns),
-                    } | {
-                        f"charts/{task_name}_success_rate": float(success_rate)
-                        for task_name, success_rate in mean_success_per_task.items()
-                    }
                     print(
                         f"total_steps={total_steps}, mean evaluation success rate: {mean_success_rate:.4f}"
                         + f" return: {mean_returns:.4f}"
@@ -882,10 +1304,12 @@ class OnPolicyAlgorithm(
                                 episodes_ended,
                                 run_timestamp,
                             ),
-                            metrics={
-                                k.removeprefix("charts/"): v
-                                for k, v in eval_metrics.items()
-                            },
+                            metrics=to_json_serializable(
+                                {
+                                    k.removeprefix("charts/"): v
+                                    for k, v in eval_metrics.items()
+                                }
+                            ),
                         )
 
                     # Reset envs again to exit eval mode
